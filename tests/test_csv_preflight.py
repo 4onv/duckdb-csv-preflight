@@ -34,6 +34,22 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         return result.returncode, json.loads(result.stdout)
 
+    def test_identical_inference_can_hide_invalid_samples(self):
+        name = self.write("samples.csv", "time,signal\n0,1.2\n1,NaN\n2,\n3,inf\n4,0.01\n")
+        status, report = self.run_check(name, "--require-finite", "signal", "--require-finite", "time")
+        self.assertEqual(status, 1)
+        self.assertEqual(report["files"][0]["numeric_issues"], [{"column": "signal", "invalid_rows": 3}])
+        self.assertEqual(report["reference"]["numeric_issues"][0]["error"], "missing")
+
+    def test_quoted_name_and_bad_reference(self):
+        name = self.write("samples.csv", '"a""b",id\n2.2,1\n3.0,2\n')
+        result = self.run_cli("check", name, name, "--require-finite", 'a"b', "--json")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        other = self.write("bad.csv", "id,reading\n1,missing\n2,3\n")
+        result = self.run_cli("check", other, other, "--require-finite", "reading", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["changed_files"], 0)
+
     def test_matching_file_and_ordered_batches(self):
         same = self.write("same.csv", "id,amount,date\n7,19,2026-11-22\n8,95,2026-11-23\n")
         another = self.write("other.csv", REFERENCE)

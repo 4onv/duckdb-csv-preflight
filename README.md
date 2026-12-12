@@ -1,6 +1,6 @@
 # DuckDB CSV Preflight
 
-**Find the file whose CSV settings changed before it reaches your import.** Compare every export against a known-good CSV using the same DuckDB sniffer. Each result shows the inferred delimiter, header, skipped rows, date formats, and column changes for that file.
+**Find the file whose CSV settings changed before it reaches your import.** Compare every export against a known-good CSV using the same DuckDB sniffer. Each result shows the inferred delimiter, header, skipped rows, date formats, and column changes for that file. Use `--require-finite` to check every reading in a measurement column.
 
 ## Try the demo
 
@@ -32,10 +32,14 @@ The comparison covers delimiter, quote, escape, newline, skipped rows, header de
 
 ## Scope
 
-DuckDB infers settings from a sample of 20,480 rows by default. `--sample-size -1` asks the sniffer to sample the whole file and can be slower. Inference can change with the sample or engine version, and a text-only file may be ambiguous. Use a representative reference and keep the DuckDB version pinned in CI. A match describes the sniffer's inference. Row validation, mixed dialects within a file, and checks against a separately declared schema require additional checks. The tool expects local files with literal paths. It does not expand globs itself. [DuckDB CSV auto-detection](https://duckdb.org/docs/stable/data/csv/auto_detection) · [Combining schemas](https://duckdb.org/docs/stable/data/multiple_files/combining_schemas)
+DuckDB infers settings from a sample of 20,480 rows by default. `--sample-size -1` asks the sniffer to sample the whole file and can be slower. Inference can change with the sample or engine version, and a text-only file may be ambiguous. Use a representative reference and keep the DuckDB version pinned in CI. A match describes the sniffer's inference. Full schema validation, mixed dialects within a file, and checks against a separately declared schema require additional checks. The tool expects local files with literal paths. It does not expand globs itself. [DuckDB CSV auto-detection](https://duckdb.org/docs/stable/data/csv/auto_detection) · [Combining schemas](https://duckdb.org/docs/stable/data/multiple_files/combining_schemas)
 
 ```sh
 python -m unittest discover -s tests -v
 ```
 
 MIT license. [November 22 research and alternatives](docs/research-2026-11-22.md)
+
+## Check every reading
+
+Run `python csv_preflight.py check reference.csv run.csv --require-finite time_s --require-finite concentration_mg_L --json` to scan both files even if the inferred schemas match. Each numeric_issues list reports missing columns or counts of null, unconvertible or nonfinite values after DuckDB reads and casts to DOUBLE. This checks the parsed values, so DuckDB coercions apply. A failing requirement exits 1 independently of changed_files. A read error exits 2. Use --sample-size -1 if a late value defeats sampled type inference. This extra pass can cost a full file read.

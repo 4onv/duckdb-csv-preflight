@@ -74,19 +74,41 @@ def differences(reference, current):
     return changes
 
 
-def inspect_file(connection, filename, sample_size):
+def numeric_issues(connection, filename, fingerprint, sample_size, required):
+    names = {item["name"] for item in fingerprint["columns"]}
+    issues = [{"column": col, "error": "missing"} for col in required if col not in names]
+    columns = [col for col in required if col in names]
+    if columns:
+        # Column names come from the inferred schema. Quote each as one identifier.
+        identifiers = ['"' + col.replace('"', '""') + '"' for col in columns]
+        checks = [f"count(*) FILTER (WHERE isfinite(try_cast({col} AS DOUBLE)) IS NOT TRUE)"
+                  for col in identifiers]
+        counts = connection.execute(
+            "SELECT " + ", ".join(checks) + " FROM read_csv(?, sample_size = ?)",
+            [Path(filename).resolve(strict=True).as_posix(), sample_size],
+        ).fetchone()
+        issues.extend({"column": col, "invalid_rows": count} for col, count in zip(columns, counts)
+                      if count)
+    return issues
+
+
+def inspect_file(connection, filename, sample_size, required=()):
     try:
-        return {"path": filename, "fingerprint": sniff(connection, filename, sample_size)}
+        fingerprint = sniff(connection, filename, sample_size)
+        result = {"path": filename, "fingerprint": fingerprint}
+        if required:
+            result["numeric_issues"] = numeric_issues(connection, filename, fingerprint, sample_size, required)
+        return result
     except InputError as error:
         return {"path": filename, "error": str(error)}
     except (OSError, RuntimeError) as error:
         return {"path": filename, "error": f"cannot open local file ({type(error).__name__})"}
     except duckdb.Error as error:
         # DuckDB diagnostics can include entire source records.
-        return {"path": filename, "error": f"DuckDB could not infer CSV settings ({type(error).__name__})"}
+        return {"path": filename, "error": f"DuckDB could not inspect CSV settings or rows ({type(error).__name__})"}
 
 
-def check(reference_path, files, sample_size, synthetic=False):
+def check(reference_path, files, sample_size, synthetic=False, required=()):
     with duckdb.connect(
         ":memory:",
         config={
@@ -94,10 +116,10 @@ def check(reference_path, files, sample_size, synthetic=False):
             "autoinstall_known_extensions": "false",
         },
     ) as connection:
-        reference = inspect_file(connection, reference_path, sample_size)
+        reference = inspect_file(connection, reference_path, sample_size, required)
         results = []
         for filename in files:
-            current = inspect_file(connection, filename, sample_size)
+            current = inspect_file(connection, filename, sample_size, required)
             if "error" not in reference and "error" not in current:
                 current["changes"] = differences(reference["fingerprint"], current["fingerprint"])
             results.append(current)
@@ -138,6 +160,10 @@ def render(report):
     print(f"Reference {ascii(reference['path'])} (DuckDB {report['duckdb_version']}, sample size {report['sample_size']})")
     if "error" in reference:
         print(f"  ERROR: {reference['error']}")
+    for item in [reference, *report["files"]]:
+        for issue in item.get("numeric_issues", []):
+            detail = "missing column" if "error" in issue else f"{issue['invalid_rows']} invalid rows"
+            print(f"  Numeric check {ascii(item['path'])} {ascii(issue['column'])}: {detail}")
     for item in report["files"]:
         print(ascii(item["path"]))
         if "error" in item:
@@ -172,13 +198,16 @@ def main(argv=None):
     check_parser.add_argument("files", nargs="+", help="candidate CSV paths")
     check_parser.add_argument("--sample-size", type=parse_sample_size, default=20_480,
                               help="DuckDB sample size (default: 20480; -1 sniffs the whole file)")
+    check_parser.add_argument("--require-finite", action="append", default=[],
+                              help="scan every row for finite numbers in this column (repeatable)")
     check_parser.add_argument("--json", action="store_true", help="emit versioned JSON")
     demo_parser = commands.add_parser("demo", help="run a labeled synthetic example")
     demo_parser.add_argument("--json", action="store_true", help="emit versioned JSON")
 
     args = parser.parse_args(argv)
     try:
-        report = demo() if args.command == "demo" else check(args.reference, args.files, args.sample_size)
+        report = demo() if args.command == "demo" else check(
+            args.reference, args.files, args.sample_size, required=list(dict.fromkeys(args.require_finite)))
     except (duckdb.Error, OSError) as error:
         print(f"csv-preflight: could not initialize the check ({type(error).__name__})", file=sys.stderr)
         return 2
@@ -188,7 +217,8 @@ def main(argv=None):
         render(report)
     if report["errors"]:
         return 2
-    return int(args.command == "check" and report["changed_files"] != 0)
+    failed = any(item.get("numeric_issues") for item in [report["reference"], *report["files"]])
+    return int(args.command == "check" and (report["changed_files"] != 0 or failed))
 
 
 if __name__ == "__main__":
